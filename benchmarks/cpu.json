@@ -1,0 +1,39 @@
+{
+  "server": "fb7654595b5adcf3237f55b3f452a7bf01d392dcce4657398b3dc1c9b6ce3d0a",
+  "models": {
+    "pocket-tts-english-q8_0.gguf": "3f71cf6a51f93c2f2e554e98970a3f49fb9a98d0c64bed5a815e65be3d2ff588",
+    "alba.safetensors": "69c32db63ca56843d994f81f343f62e0bf2d73f7e4c9bc73e44bb1110b1d8845"
+  },
+  "request": {
+    "model": "pocket_tts",
+    "input": "The red ceramic cup is on the table.",
+    "response_format": "wav"
+  },
+  "runs": [
+    {
+      "seconds": 1.321,
+      "rate": 24000,
+      "frames": 53760,
+      "duration": 2.24,
+      "rms": 0.114671,
+      "sha256": "b2bfff9bf9133e29a01d706f960eb1cd14382b4ab1a7605a04610d79ab89b8a5"
+    },
+    {
+      "seconds": 1.31,
+      "rate": 24000,
+      "frames": 53760,
+      "duration": 2.24,
+      "rms": 0.114671,
+      "sha256": "b2bfff9bf9133e29a01d706f960eb1cd14382b4ab1a7605a04610d79ab89b8a5"
+    },
+    {
+      "seconds": 1.346,
+      "rate": 24000,
+      "frames": 53760,
+      "duration": 2.24,
+      "rms": 0.114671,
+      "sha256": "b2bfff9bf9133e29a01d706f960eb1cd14382b4ab1a7605a04610d79ab89b8a5"
+    }
+  ],
+  "ready_seconds": 0.538
+}

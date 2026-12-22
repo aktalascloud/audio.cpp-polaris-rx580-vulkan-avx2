@@ -4,6 +4,37 @@
 
 [Download / Скачать](https://github.com/aktalascloud/audio.cpp-polaris-rx580-vulkan-avx2/releases/latest) · [Русский](#русский) · [Build / Сборка](#build) · [Upstream README](README.upstream.md)
 
+## Measurements / Замеры
+
+2026-12-22 · [v0.9.9-80bc63e0-polaris.1](https://github.com/aktalascloud/audio.cpp-polaris-rx580-vulkan-avx2/releases/tag/v0.9.9-80bc63e0-polaris.1) · Windows build 26200 · AMD Radeon RX 580 2048SP (Vulkan Wave64, driver 31.0.14037.18001) · Xeon E5-2696 v3 (10C/20T visible) · 32 GB RAM · 12 CPU threads.
+
+PocketTTS English Q8_0 · Alba · seed 42 · “The red ceramic cup is on the table.” · 24 kHz PCM16 · 53,760 frames (2.24 s) per response.
+
+| Backend | Ready / Готовность | First / Первый | Warm 1 | Warm 2 | Warm mean / Среднее |
+|---|---:|---:|---:|---:|---:|
+| CPU | 0.538 s | 1.321 s | 1.310 s | 1.346 s | 1.328 s |
+| Vulkan | 0.533 s | 2.393 s | 0.350 s | 0.353 s | 0.3515 s |
+
+**3.78×** lower elapsed time ratio (CPU / Vulkan) on two warm requests. CPU won the first request. Server readiness is measured separately by polling, excluding model hashing. All six WAVs were non-silent. Waveform hashes differ between backends. No listening test or comparison to a stock binary.
+
+После прогрева отношение времени CPU к времени Vulkan составило **3,78**. Первый запрос быстрее на CPU. Готовность сервера измерена отдельно, без подсчёта хешей. Все шесть WAV содержат сигнал. Хеши CPU и Vulkan различаются. Качество голоса и выигрыш относительно оригинальной сборки не оценивались.
+
+[Model / Модель](https://huggingface.co/audio-cpp/audio.cpp-gguf/tree/main/PocketTTS-GGUF/english) — keep `embeddings/alba.safetensors` next to the model directory as packaged. Сохраните структуру каталога с подпапкой embeddings.
+
+**Evidence / Данные** · [cpu.json](benchmarks/cpu.json) · [vulkan.json](benchmarks/vulkan.json) · [Python script / Скрипт](benchmarks/benchmark.py)
+
+Python 3.11+ · run from a writable directory with the release binary and models. Запускайте из папки с правами записи. Скрипт поднимает временный сервер на localhost, записывает результаты и завершает только свой процесс.
+
+```powershell
+python -m pip install numpy
+python .\benchmarks\benchmark.py .\audiocpp_server.exe .\english\pocket-tts-english-q8_0.gguf cpu
+Rename-Item results.json cpu.json
+python .\benchmarks\benchmark.py .\audiocpp_server.exe .\english\pocket-tts-english-q8_0.gguf vulkan
+Rename-Item results.json vulkan.json
+```
+
+
+
 ## English
 
 Vulkan queue 0 on Polaris, Flash Attention changes and staged mapping of GGUF tensors on Windows. Use `gguf_mapping=full` for full mapping. Full model-set build. Voice models need compatible weights and sometimes a vocoder. See the [server guide](app/server/README.md).
