@@ -1,0 +1,22 @@
+{
+  "cases": [
+    {
+      "id": "cohere_asr_session_reuse",
+      "coverage": "Short-long-short graph reuse, bounded chunk batches, punctuation and chunk-mode switching",
+      "family": "cohere_asr",
+      "model": "Cohere-Transcribe-GGUF/cohere-transcribe-03-2026-bf16.gguf",
+      "task": "asr",
+      "mode": "offline",
+      "outputs": ["text"],
+      "requests": [
+        {"id": "short", "audio": "assets/resources/sample_16k.wav"},
+        {"id": "long", "audio": "assets/resources/qwen3_tts_longform_asr_input.wav"},
+        {"id": "short_again", "audio": "assets/resources/sample_16k.wav"},
+        {"id": "no_pnc", "audio": "assets/resources/sample_16k.wav", "options": {"pnc": false}},
+        {"id": "unsegmented", "audio": "assets/resources/sample_16k.wav", "options": {"audio_chunk_mode": "none"}},
+        {"id": "fixed", "audio": "assets/resources/sample_16k.wav", "options": {"audio_chunk_mode": "fixed", "audio_chunk_duration_sec": 5}},
+        {"id": "short_after_fixed", "audio": "assets/resources/sample_16k.wav"}
+      ]
+    }
+  ]
+}

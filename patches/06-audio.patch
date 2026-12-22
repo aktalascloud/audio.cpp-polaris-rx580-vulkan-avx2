@@ -1,0 +1,893 @@
+diff --git a/app/server/README.md b/app/server/README.md
+index 154bf44a..fc570e26 100644
+--- a/app/server/README.md
++++ b/app/server/README.md
+@@ -551,6 +551,11 @@ peak workspace of every inference.
+ > needed by one model. `lazy_load` changes when loading happens; it does not make
+ > a model smaller. The first request after an unload pays the load cost again.
+ 
++On Windows, [GGUF weight mapping](../../docs/gguf.md#weight-mapping) defaults to
++short-lived tensor views to reduce peak RAM during loading. Set
++`"load_options": { "gguf_mapping": "full" }` on a model to use the original
++whole-file reader.
++
+ ### Logging and request limits
+ 
+ Start with `--log --log-file server.log` when diagnosing failures. Request-body
+diff --git a/app/server/main.cpp b/app/server/main.cpp
+index 5cdf2aee..720e8d89 100644
+--- a/app/server/main.cpp
++++ b/app/server/main.cpp
+@@ -26,7 +26,9 @@
+ 
+ #if defined(_WIN32)
+ #define WIN32_LEAN_AND_MEAN
++#ifndef NOMINMAX
+ #define NOMINMAX
++#endif
+ #include <windows.h>
+ #endif
+ 
+diff --git a/cmake/tests/extended.cmake b/cmake/tests/extended.cmake
+index e05bc69a..e8480f25 100644
+--- a/cmake/tests/extended.cmake
++++ b/cmake/tests/extended.cmake
+@@ -311,4 +311,8 @@ if (ENGINE_ENABLE_VULKAN)
+     target_link_libraries(vulkan_tq2_1_test PRIVATE ggml)
+     add_test(NAME vulkan_tq2_1_test COMMAND vulkan_tq2_1_test)
+     set_tests_properties(vulkan_tq2_1_test PROPERTIES LABELS "extended;vulkan" SKIP_RETURN_CODE 77)
++    add_executable(vulkan_fa_overflow_test tests/unittests/test_vulkan_fa_overflow.cpp)
++    target_link_libraries(vulkan_fa_overflow_test PRIVATE ggml)
++    add_test(NAME vulkan_fa_overflow_test COMMAND vulkan_fa_overflow_test)
++    set_tests_properties(vulkan_fa_overflow_test PROPERTIES LABELS "extended;vulkan" SKIP_RETURN_CODE 77)
+ endif()
+diff --git a/docs/gguf.md b/docs/gguf.md
+index 841a98b5..2e4e6c75 100644
+--- a/docs/gguf.md
++++ b/docs/gguf.md
+@@ -54,6 +54,23 @@ contracts fail without fallback. `--log` reports the selection as
+ `runtime.model.contract_spec @gguf/<family>.json`. To select a local file or
+ directory literally named `embedded`, use `./embedded` or its absolute path.
+ 
++## Weight Mapping
++
++The `gguf_mapping` load option controls how GGUF tensor sources read weights.
++Pass `--load-option gguf_mapping=full` to `audiocpp_cli` or `audiocpp_server`,
++or set `"load_options": { "gguf_mapping": "full" }` in an individual server
++model entry. The setting applies when the registry opens a source and stays
++with that source if its storage is released and reopened.
++
++| Value | Behavior |
++|---|---|
++| `auto` (default) | On Windows, map the requested tensor and release the view after the copy. Fall back to the whole-file reader if the mapping object cannot be created. Other platforms keep the whole-file reader. |
++| `full` | Use the original whole-file reader on every platform. |
++| `tensor` | Require per-tensor mapping on Windows. Other platforms reject this value. |
++
++Short-lived views can reduce the peak Windows working set during model
++loading. Resident weights and inference buffers still need the same memory.
++
+ ## Support And Test Status
+ 
+ AuK Base and AuK-Flash use separate GGUFs for the generator, Qwen conditioner,
+diff --git a/external/ggml/src/ggml-cpu/ggml-cpu.c b/external/ggml/src/ggml-cpu/ggml-cpu.c
+index d7e7fc7d..6091c5b7 100644
+--- a/external/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/external/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2706,7 +2706,7 @@ static bool ggml_thread_apply_priority(int32_t prio) {
+         // Newer Windows 11 versions aggressively park (offline) CPU cores and often place
+         // all our threads onto the first 4 cores which results in terrible performance with
+         // n_threads > 4
+-        #if _WIN32_WINNT >= 0x0602
++        #if _WIN32_WINNT >= 0x0602 && defined(THREAD_POWER_THROTTLING_CURRENT_VERSION)
+         THREAD_POWER_THROTTLING_STATE t;
+         ZeroMemory(&t, sizeof(t));
+         t.Version     = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+diff --git a/external/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/external/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 5cee34b6..3fce4a85 100644
+--- a/external/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/external/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -5465,11 +5465,20 @@ static vk_device ggml_vk_get_device(size_t idx) {
+         // Allow overriding avoiding the graphics queue because it can increase performance on RADV
+         const bool allow_graphics_queue = (getenv("GGML_VK_ALLOW_GRAPHICS_QUEUE") != nullptr);
+         const vk::QueueFlagBits graphics_flag = allow_graphics_queue ? (vk::QueueFlagBits)0 : vk::QueueFlagBits::eGraphics;
+-        const uint32_t compute_queue_family_index = ggml_vk_find_queue_family_index(queue_family_props, vk::QueueFlagBits::eCompute, graphics_flag, -1, 1);
+-        const uint32_t transfer_queue_family_index = ggml_vk_find_queue_family_index(queue_family_props, vk::QueueFlagBits::eTransfer, vk::QueueFlagBits::eCompute | graphics_flag, compute_queue_family_index, 1);
+-
+-        const float priorities[] = { 1.0f, 1.0f };
+-        device->single_queue = compute_queue_family_index == transfer_queue_family_index && queue_family_props[compute_queue_family_index].queueCount == 1;
++        uint32_t compute_queue_family_index = ggml_vk_find_queue_family_index(queue_family_props, vk::QueueFlagBits::eCompute, graphics_flag, -1, 1);
++        uint32_t transfer_queue_family_index = ggml_vk_find_queue_family_index(queue_family_props, vk::QueueFlagBits::eTransfer, vk::QueueFlagBits::eCompute | graphics_flag, compute_queue_family_index, 1);
++
++        const float priorities[] = { 1.0f, 1.0f };
++        // Polaris Wave64: avoid cross-family transfers on the legacy AMD driver.
++        const bool polaris_queue = device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_GCN &&
++            device->subgroup_size == 64 && (device->properties.deviceID == 0x67df || device->properties.deviceID == 0x6fdf) &&
++            !queue_family_props.empty() && (queue_family_props[0].queueFlags & vk::QueueFlagBits::eCompute) &&
++            !getenv("GGML_VK_DISABLE_POLARIS_QUEUE");
++        if (polaris_queue) {
++            compute_queue_family_index = transfer_queue_family_index = 0;
++            GGML_LOG_INFO("ggml_vulkan: Polaris Wave64 single queue 0\n");
++        }
++        device->single_queue = polaris_queue || (compute_queue_family_index == transfer_queue_family_index && queue_family_props[compute_queue_family_index].queueCount == 1);
+ 
+         std::vector<vk::DeviceQueueCreateInfo> device_queue_create_infos;
+         if (compute_queue_family_index != transfer_queue_family_index) {
+diff --git a/external/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp b/external/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+index 31445b71..71b0625e 100644
+--- a/external/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
++++ b/external/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+@@ -462,6 +462,7 @@ void main() {
+                 }
+                 rowmaxf = max(rowmaxf, float(Sf[r][c]));
+             }
++            rowmaxf += FATTN_KQ_MAX_OFFSET;
+             float Moldf = Mf[r];
+ 
+             // M = max(rowmax, Mold)
+diff --git a/external/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp b/external/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp
+index f226e7c8..4ea70b0c 100644
+--- a/external/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp
++++ b/external/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp
+@@ -340,6 +340,7 @@ void main() {
+                 }
+                 rowmaxf = max(rowmaxf, float(sfsh[r_vec + (c * cols_per_iter + col_tid) * sfshstride][r_comp]));
+             }
++            rowmaxf += FATTN_KQ_MAX_OFFSET;
+             float Moldf = Mf[r];
+ 
+             // Compute max across the row
+diff --git a/include/engine/framework/assets/gguf_mapping.h b/include/engine/framework/assets/gguf_mapping.h
+new file mode 100644
+index 00000000..4427fb07
+--- /dev/null
++++ b/include/engine/framework/assets/gguf_mapping.h
+@@ -0,0 +1,24 @@
++#pragma once
++
++#include "engine/framework/io/binary.h"
++
++#include <string_view>
++
++namespace engine::assets {
++
++// Applies to GGUF sources opened by a synchronous loader on this thread.
++// Each source keeps its own policy when storage is released and reopened.
++class ScopedGgufMapping {
++public:
++    explicit ScopedGgufMapping(std::string_view mode);
++    ~ScopedGgufMapping();
++    ScopedGgufMapping(const ScopedGgufMapping &) = delete;
++    ScopedGgufMapping & operator=(const ScopedGgufMapping &) = delete;
++
++    [[nodiscard]] static io::BinaryRangeFile::Mapping current() noexcept;
++
++private:
++    io::BinaryRangeFile::Mapping previous_;
++};
++
++}  // namespace engine::assets
+diff --git a/include/engine/framework/io/binary.h b/include/engine/framework/io/binary.h
+index 46715641..9f147d4a 100644
+--- a/include/engine/framework/io/binary.h
++++ b/include/engine/framework/io/binary.h
+@@ -3,6 +3,7 @@
+ #include <cstdint>
+ #include <cstddef>
+ #include <filesystem>
++#include <memory>
+ #include <utility>
+ #include <vector>
+ 
+@@ -37,6 +38,46 @@ private:
+ 
+ // require_mapping forbids an owned full-file copy when mapping is unavailable.
+ BinaryBlob read_binary_blob(const std::filesystem::path & path, bool require_mapping = false);
++
++// For synchronous consumers that only need one region at a time. A View must
++// not outlive its file. Auto prefers per-view mapping on Windows and
++// otherwise uses the existing whole-file reader.
++class BinaryRangeFile {
++public:
++    enum class Mapping { Auto, Full, PerView };
++    explicit BinaryRangeFile(const std::filesystem::path & path, Mapping mode);
++    BinaryRangeFile(const BinaryRangeFile &) = delete;
++    BinaryRangeFile & operator=(const BinaryRangeFile &) = delete;
++    [[nodiscard]] size_t size() const noexcept { return size_; }
++
++    class View {
++    public:
++        View(const BinaryRangeFile & file, size_t offset, size_t length);
++        ~View();
++        View(const View &) = delete;
++        View & operator=(const View &) = delete;
++
++        [[nodiscard]] const std::byte * data() const noexcept { return data_; }
++        [[nodiscard]] size_t size() const noexcept { return size_; }
++
++    private:
++        const BinaryRangeFile & file_;
++        size_t offset_;
++        size_t size_;
++        const std::byte * data_ = nullptr;
++#if defined(_WIN32)
++        const void * base_ = nullptr;
++#endif
++    };
++
++private:
++    BinaryBlob blob_;
++    size_t size_ = 0;
++#if defined(_WIN32)
++    std::shared_ptr<void> mapping_;
++#endif
++};
++
+ std::vector<std::byte> read_binary_file(const std::filesystem::path & path);
+ std::vector<float> read_f32_file(const std::filesystem::path & path);
+ std::vector<int32_t> read_i32_file(const std::filesystem::path & path);
+diff --git a/src/community_models/latentsync/video.cpp b/src/community_models/latentsync/video.cpp
+index 44b80e5d..77b3b835 100644
+--- a/src/community_models/latentsync/video.cpp
++++ b/src/community_models/latentsync/video.cpp
+@@ -8,7 +8,9 @@
+ #include <string>
+ 
+ #ifdef _WIN32
++#ifndef NOMINMAX
+ #define NOMINMAX
++#endif
+ #include <windows.h>
+ #include <fcntl.h>
+ #include <io.h>
+diff --git a/src/framework/assets/tensor_source.cpp b/src/framework/assets/tensor_source.cpp
+index 4ab0ed71..00da510c 100644
+--- a/src/framework/assets/tensor_source.cpp
++++ b/src/framework/assets/tensor_source.cpp
+@@ -1,4 +1,5 @@
+ #include "engine/framework/assets/tensor_source.h"
++#include "engine/framework/assets/gguf_mapping.h"
+ #include "engine/framework/assets/gguf_metadata_cache.h"
+ #include "engine/framework/assets/weight_adapter.h"
+ #include "engine/framework/assets/torch_bin.h"
+@@ -33,6 +34,9 @@
+ namespace engine::assets {
+ namespace {
+ 
++using Mapping = io::BinaryRangeFile::Mapping;
++thread_local Mapping active_gguf_mapping = Mapping::Auto;
++
+ enum class TensorContainer { Safetensors, Torch, Gguf };
+ constexpr std::pair<std::string_view, TensorContainer> kTensorContainers[] = {
+     {".safetensors", TensorContainer::Safetensors},
+@@ -886,7 +890,7 @@ public:
+         }
+         gguf_free(gguf);
+         ggml_free(tensor_context);
+-        bytes_ = engine::io::read_binary_blob(source_path_);
++        storage_.emplace(source_path_, mapping_);
+     }
+ 
+     const std::filesystem::path & source_path() const noexcept override { return source_path_; }
+@@ -915,18 +919,17 @@ public:
+ 
+     void release_storage() const override {
+         auto lock = lock_storage();
+-        bytes_ = engine::io::BinaryBlob();
++        storage_.reset();
+     }
+ 
+     RawTensorData require_tensor_data(std::string_view name) const override {
+         const auto & info = require_info(name);
+         auto lock = lock_storage();
+-        const auto [data, byte_size] = require_data_range(info);
++        const auto view = require_data_range(info);
+         RawTensorData out;
+         out.metadata = {info.logical_name, info.dtype, info.shape};
+-        out.bytes.resize(byte_size);
+-        std::memcpy(out.bytes.data(), data, byte_size);
+-        bytes_.discard_range(data_begin_ + info.data_offset, byte_size);
++        out.bytes.resize(view.size());
++        if (view.size()) std::memcpy(out.bytes.data(), view.data(), view.size());
+         return out;
+     }
+ 
+@@ -940,18 +943,21 @@ public:
+         const auto shape = shape_from_dims(expected_shape);
+         const ggml_type type = ggml_type_for_tensor_storage(resolve_tensor_storage_type(*this, name, storage_type));
+         auto lock = lock_storage();
+-        const auto [data, byte_size] = require_data_range(info);
+-        if (info.type == type) {
+-            validate_raw_tensor_byte_size(name, shape, type, byte_size);
+-            set_tensor_bytes(tensor, data, byte_size, name);
+-            bytes_.discard_range(data_begin_ + info.data_offset, byte_size);
+-            return;
++        std::vector<std::byte> raw_bytes;
++        {
++            // set_tensor_bytes completes the upload synchronously. Release the
++            // source pages before the next tensor or any conversion scratch.
++            const auto view = require_data_range(info);
++            if (info.type == type) {
++                validate_raw_tensor_byte_size(name, shape, type, view.size());
++                set_tensor_bytes(tensor, view.data(), view.size(), name);
++                return;
++            }
++            raw_bytes.resize(view.size());
++            if (view.size()) std::memcpy(raw_bytes.data(), view.data(), view.size());
+         }
+-        std::vector<std::byte> raw_bytes(byte_size);
+-        std::memcpy(raw_bytes.data(), data, byte_size);
+         const auto values = decode_tensor_data_f32(name, TensorData{shape, info.type, std::move(raw_bytes)});
+         set_backend_tensor_from_f32(tensor, name, values, shape, type);
+-        bytes_.discard_range(data_begin_ + info.data_offset, byte_size);
+     }
+ 
+     void set_backend_f32_tensor(
+@@ -987,10 +993,9 @@ public:
+             throw std::runtime_error("tensor is not an I64 scalar: " + std::string(name));
+         }
+         auto lock = lock_storage();
+-        const auto [data, byte_size] = require_data_range(info);
+-        (void) byte_size;
++        const auto view = require_data_range(info);
+         int64_t value = 0;
+-        std::memcpy(&value, data, sizeof(value));
++        std::memcpy(&value, view.data(), sizeof(value));
+         return value;
+     }
+ 
+@@ -1001,13 +1006,13 @@ private:
+         return infos_[it->second];
+     }
+ 
+-    std::pair<const std::byte *, size_t> require_data_range(const GgufTensorInfo & info) const {
+-        if (bytes_.empty()) bytes_ = engine::io::read_binary_blob(source_path_);
+-        const size_t offset = data_begin_ + info.data_offset;
+-        if (offset > bytes_.size() || info.byte_size > bytes_.size() - offset) {
++    engine::io::BinaryRangeFile::View require_data_range(const GgufTensorInfo & info) const {
++        if (!storage_) storage_.emplace(source_path_, mapping_);
++        if (data_begin_ > storage_->size() || info.data_offset > storage_->size() - data_begin_ ||
++            info.byte_size > storage_->size() - data_begin_ - info.data_offset) {
+             throw std::runtime_error("GGUF tensor data range is out of bounds: " + info.logical_name);
+         }
+-        return {bytes_.data() + static_cast<std::ptrdiff_t>(offset), info.byte_size};
++        return {*storage_, data_begin_ + info.data_offset, info.byte_size};
+     }
+ 
+     std::filesystem::path source_path_;
+@@ -1022,7 +1027,8 @@ private:
+         if (synchronized_access_) { lock.lock(); }
+         return lock;
+     }
+-    mutable engine::io::BinaryBlob bytes_;
++    const Mapping mapping_ = ScopedGgufMapping::current();
++    mutable std::optional<engine::io::BinaryRangeFile> storage_;
+ };
+ 
+ std::unordered_map<std::string, std::string> parse_indexed_tensor_weight_map(
+@@ -1919,6 +1925,30 @@ std::vector<std::string> read_gguf_embedded_sidecar_names(const std::filesystem:
+ 
+ }  // namespace
+ 
++ScopedGgufMapping::ScopedGgufMapping(std::string_view mode) : previous_(active_gguf_mapping) {
++    if (mode == "auto") {
++        active_gguf_mapping = Mapping::Auto;
++    } else if (mode == "full") {
++        active_gguf_mapping = Mapping::Full;
++    } else if (mode == "tensor") {
++#if defined(_WIN32)
++        active_gguf_mapping = Mapping::PerView;
++#else
++        throw std::invalid_argument("gguf_mapping=tensor requires Windows");
++#endif
++    } else {
++        throw std::invalid_argument("gguf_mapping must be auto, full or tensor");
++    }
++}
++
++ScopedGgufMapping::~ScopedGgufMapping() {
++    active_gguf_mapping = previous_;
++}
++
++Mapping ScopedGgufMapping::current() noexcept {
++    return active_gguf_mapping;
++}
++
+ ScopedGgufMetadataCache::ScopedGgufMetadataCache() {
+     ++gguf_metadata_cache.depth;
+ }
+diff --git a/src/framework/io/binary.cpp b/src/framework/io/binary.cpp
+index 6154133b..5fbc932f 100644
+--- a/src/framework/io/binary.cpp
++++ b/src/framework/io/binary.cpp
+@@ -5,6 +5,7 @@
+ #include <fstream>
+ #include <limits>
+ #include <stdexcept>
++#include <system_error>
+ 
+ #if defined(__unix__) || defined(__APPLE__)
+ #include <fcntl.h>
+@@ -21,6 +22,25 @@
+ namespace engine::io {
+ namespace {
+ 
++#if defined(_WIN32)
++std::shared_ptr<void> open_read_mapping(const std::filesystem::path & path, size_t & size) {
++    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
++        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
++        FILE_ATTRIBUTE_NORMAL, nullptr);
++    if (file == INVALID_HANDLE_VALUE) return {};
++    LARGE_INTEGER length {};
++    HANDLE mapping = nullptr;
++    if (GetFileSizeEx(file, &length) && length.QuadPart >= 0 &&
++        static_cast<uint64_t>(length.QuadPart) <= std::numeric_limits<size_t>::max()) {
++        size = static_cast<size_t>(length.QuadPart);
++        if (size != 0) mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
++    }
++    CloseHandle(file);
++    if (!mapping) return {};
++    return std::shared_ptr<void>(mapping, CloseHandle);
++}
++#endif
++
+ template <typename T>
+ std::vector<T> read_typed_file(const std::filesystem::path & path) {
+     std::ifstream input(path, std::ios::binary);
+@@ -158,44 +178,13 @@ BinaryBlob read_binary_blob(const std::filesystem::path & path, bool require_map
+         }
+     }
+ #elif defined(_WIN32)
+-    const HANDLE file = CreateFileW(
+-        path.c_str(),
+-        GENERIC_READ,
+-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+-        nullptr,
+-        OPEN_EXISTING,
+-        FILE_ATTRIBUTE_NORMAL,
+-        nullptr);
+-    if (file != INVALID_HANDLE_VALUE) {
+-        LARGE_INTEGER file_size {};
+-        if (GetFileSizeEx(file, &file_size) != 0 &&
+-            file_size.QuadPart >= 0 &&
+-            static_cast<unsigned long long>(file_size.QuadPart) <=
+-                static_cast<unsigned long long>(
+-                    std::numeric_limits<size_t>::max())) {
+-            const size_t size = static_cast<size_t>(file_size.QuadPart);
+-            if (size == 0) {
+-                CloseHandle(file);
+-                return BinaryBlob();
+-            }
+-            const HANDLE mapping = CreateFileMappingW(
+-                file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+-            if (mapping != nullptr) {
+-                const void * mapped = MapViewOfFile(
+-                    mapping, FILE_MAP_READ, 0, 0, 0);
+-                CloseHandle(mapping);
+-                CloseHandle(file);
+-                if (mapped != nullptr) {
+-                    return BinaryBlob(
+-                        static_cast<const std::byte *>(mapped), size);
+-                }
+-            } else {
+-                CloseHandle(file);
+-            }
+-        } else {
+-            CloseHandle(file);
++    size_t mapped_size = std::numeric_limits<size_t>::max();
++    if (const auto mapping = open_read_mapping(path, mapped_size)) {
++        if (const void * mapped = MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0)) {
++            return BinaryBlob(static_cast<const std::byte *>(mapped), mapped_size);
+         }
+     }
++    if (mapped_size == 0) return BinaryBlob();
+ #endif
+     if (require_mapping) {
+         throw std::runtime_error("failed to memory-map binary file: " + path.string());
+@@ -237,6 +226,58 @@ BinaryBlob read_binary_blob(const std::filesystem::path & path, bool require_map
+     return BinaryBlob(std::move(bytes));
+ }
+ 
++BinaryRangeFile::BinaryRangeFile(const std::filesystem::path & path, Mapping mode) {
++#if defined(_WIN32)
++    if (mode != Mapping::Full) {
++        size_ = std::numeric_limits<size_t>::max();
++        mapping_ = open_read_mapping(path, size_);
++        if (mapping_ || size_ == 0) return;
++    }
++#endif
++    if (mode == Mapping::PerView) {
++        throw std::runtime_error("failed to create per-view file mapping: " + path.string());
++    }
++    blob_ = read_binary_blob(path);
++    size_ = blob_.size();
++}
++
++BinaryRangeFile::View::View(const BinaryRangeFile & file, size_t offset, size_t length)
++    : file_(file), offset_(offset), size_(length) {
++    if (offset > file.size_ || length > file.size_ - offset) {
++        throw std::out_of_range("binary view exceeds file size");
++    }
++    if (length == 0) return;  // A zero-length MapViewOfFile maps to EOF.
++#if defined(_WIN32)
++    if (file.mapping_) {
++        static const size_t granularity = [] {
++            SYSTEM_INFO info {};
++            GetSystemInfo(&info);
++            return static_cast<size_t>(info.dwAllocationGranularity);
++        }();
++        const size_t prefix = offset % granularity;
++        const uint64_t aligned = offset - prefix;
++        base_ = MapViewOfFile(file.mapping_.get(), FILE_MAP_READ,
++            static_cast<DWORD>(aligned >> 32), static_cast<DWORD>(aligned), prefix + length);
++        if (!base_) {
++            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "MapViewOfFile");
++        }
++        data_ = static_cast<const std::byte *>(base_) + prefix;
++        return;
++    }
++#endif
++    data_ = file.blob_.data() + offset;
++}
++
++BinaryRangeFile::View::~View() {
++#if defined(_WIN32)
++    if (base_) {
++        UnmapViewOfFile(base_);
++        return;
++    }
++#endif
++    file_.blob_.discard_range(offset_, size_);
++}
++
+ std::vector<std::byte> read_binary_file(const std::filesystem::path & path) {
+     auto blob = read_binary_blob(path);
+     std::vector<std::byte> bytes(blob.size());
+diff --git a/src/framework/io/cache_key.cpp b/src/framework/io/cache_key.cpp
+index 08b34c51..0a723f2c 100644
+--- a/src/framework/io/cache_key.cpp
++++ b/src/framework/io/cache_key.cpp
+@@ -13,7 +13,9 @@
+ 
+ #ifdef _WIN32
+ #define WIN32_LEAN_AND_MEAN
++#ifndef NOMINMAX
+ #define NOMINMAX
++#endif
+ #include <windows.h>
+ #else
+ #include <dlfcn.h>
+diff --git a/src/framework/runtime/registry.cpp b/src/framework/runtime/registry.cpp
+index 83546922..dc0ab274 100644
+--- a/src/framework/runtime/registry.cpp
++++ b/src/framework/runtime/registry.cpp
+@@ -1,5 +1,6 @@
+ #include "engine/framework/runtime/registry.h"
+ 
++#include "engine/framework/assets/gguf_mapping.h"
+ #include "engine/framework/assets/gguf_metadata_cache.h"
+ #include "engine/framework/core/load_progress.h"
+ #include "engine/framework/debug/trace.h"
+@@ -22,6 +23,11 @@ namespace engine::runtime {
+ 
+ namespace {
+ 
++std::string_view gguf_mapping_option(const ModelLoadRequest & request) {
++    const auto it = request.options.find("gguf_mapping");
++    return it == request.options.end() ? std::string_view{"auto"} : std::string_view{it->second};
++}
++
+ std::vector<std::string> split_csv(std::string value) {
+     std::vector<std::string> items;
+     size_t start = 0;
+@@ -138,6 +144,7 @@ std::vector<LoaderAdvertisement> ModelRegistry::advertise_loaders() const {
+ }
+ 
+ ModelInspection ModelRegistry::inspect(const ModelLoadRequest & request) const {
++    engine::assets::ScopedGgufMapping mapping(gguf_mapping_option(request));
+     engine::assets::ScopedGgufMetadataCache gguf_metadata_cache;
+     engine::model_spec::ScopedSpecOverride spec_override(request.model_spec_override, request.model_path);
+     validate_request(request);
+@@ -155,6 +162,7 @@ ModelInspection ModelRegistry::inspect(const std::filesystem::path & model_path)
+ }
+ 
+ std::unique_ptr<ILoadedVoiceModel> ModelRegistry::load(const ModelLoadRequest & request) const {
++    engine::assets::ScopedGgufMapping mapping(gguf_mapping_option(request));
+     engine::assets::ScopedGgufMetadataCache gguf_metadata_cache;
+     engine::model_spec::ScopedSpecOverride spec_override(request.model_spec_override, request.model_path);
+     validate_request(request);
+@@ -360,6 +368,7 @@ bool claims_exact_file(const IVoiceModelLoader & loader, const ModelLoadRequest
+ }  // namespace
+ 
+ std::unique_ptr<ILoadedVoiceModel> load_vad_model(const ModelLoadRequest & request) {
++    engine::assets::ScopedGgufMapping mapping(gguf_mapping_option(request));
+     engine::assets::ScopedGgufMetadataCache gguf_metadata_cache;
+     engine::model_spec::ScopedSpecOverride spec_override(request.model_spec_override, request.model_path);
+     // Internal load for a host session (e.g. ASR chunking): call the loader directly so the
+diff --git a/tests/unittests/test_gguf_tensor_source.cpp b/tests/unittests/test_gguf_tensor_source.cpp
+index 4e59175d..ccd46612 100644
+--- a/tests/unittests/test_gguf_tensor_source.cpp
++++ b/tests/unittests/test_gguf_tensor_source.cpp
+@@ -1,6 +1,7 @@
+ #include "engine/framework/model_spec/package.h"
+ #include "engine/framework/assets/tensor_source.h"
+ #include "engine/framework/assets/gguf_metadata.h"
++#include "engine/framework/assets/gguf_mapping.h"
+ #include "engine/framework/assets/gguf_metadata_cache.h"
+ #include "engine/framework/assets/weight_adapter.h"
+ #include "engine/framework/assets/resource_bundle.h"
+@@ -28,6 +29,79 @@
+ 
+ namespace {
+ 
++void test_gguf_mapping_policy() {
++    using engine::assets::ScopedGgufMapping;
++    using engine::test::require;
++    using Mapping = engine::io::BinaryRangeFile::Mapping;
++    require(ScopedGgufMapping::current() == Mapping::Auto, "GGUF default mapping");
++    {
++        const ScopedGgufMapping full("full");
++        require(ScopedGgufMapping::current() == Mapping::Full, "whole-file override");
++        {
++            const ScopedGgufMapping automatic("auto");
++            require(ScopedGgufMapping::current() == Mapping::Auto, "explicit auto mapping");
++        }
++        const auto other = std::async(std::launch::async, ScopedGgufMapping::current).get();
++        require(other == Mapping::Auto, "mapping leaked across threads");
++        bool rejected = false;
++        try { const ScopedGgufMapping invalid("typo"); }
++        catch (const std::invalid_argument &) { rejected = true; }
++        require(rejected && ScopedGgufMapping::current() == Mapping::Full, "invalid or nested mapping changed policy");
++    }
++#if defined(_WIN32)
++    {
++        const ScopedGgufMapping tensor("tensor");
++        require(ScopedGgufMapping::current() == Mapping::PerView, "per-tensor override");
++    }
++#else
++    bool rejected = false;
++    try { const ScopedGgufMapping tensor("tensor"); }
++    catch (const std::invalid_argument &) { rejected = true; }
++    require(rejected, "tensor mapping needs Windows");
++#endif
++    require(ScopedGgufMapping::current() == Mapping::Auto, "GGUF mapping was not restored");
++}
++
++void test_unaligned_tensor_views() {
++    using engine::io::BinaryRangeFile;
++    using engine::test::require;
++    using Mapping = BinaryRangeFile::Mapping;
++    const auto path = std::filesystem::temp_directory_path() / "audiocpp_tensor_views.bin";
++    constexpr size_t page = 64 * 1024;
++    std::vector<char> bytes(4 * page + 37);
++    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<char>(i % 251);
++    {
++        std::ofstream out(path, std::ios::binary);
++        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
++        require(out.good(), "write tensor view fixture");
++    }
++    for (const auto mode : {Mapping::Auto, Mapping::Full}) {
++        const BinaryRangeFile file(path, mode);
++        require(file.size() == bytes.size(), "mapped file length");
++        const BinaryRangeFile::View tail(file, 3 * page + 13, page + 24);
++#if defined(_WIN32)
++        // Two live views of the same byte alias only with a whole-file mapping.
++        const BinaryRangeFile::View duplicate(file, 3 * page + 13, 1);
++        require((tail.data() == duplicate.data()) == (mode == Mapping::Full), "wrong Windows mapping policy");
++#endif
++        for (const size_t offset : {2 * page + 31, page - 3, page, size_t{0}}) {
++            const BinaryRangeFile::View view(file, offset, page + 5);
++            require(view.size() == page + 5 && std::memcmp(view.data(), bytes.data() + offset, view.size()) == 0,
++                    "unaligned view changed the data");
++        }
++        require(std::memcmp(tail.data(), bytes.data() + 3 * page + 13, tail.size()) == 0,
++                "closing other views invalidated the last tensor");
++        require(BinaryRangeFile::View(file, file.size(), 0).size() == 0, "empty view at EOF");
++        for (const size_t offset : {file.size() - 1, std::numeric_limits<size_t>::max()}) {
++            bool rejected = false;
++            try { (void) BinaryRangeFile::View(file, offset, 2); }
++            catch (const std::out_of_range &) { rejected = true; }
++            require(rejected, "out-of-bounds view accepted");
++        }
++    }
++    std::filesystem::remove(path);
++}
++
+ void test_typed_gguf_metadata() {
+     using engine::test::require;
+     using engine::test::require_eq;
+@@ -930,9 +1004,15 @@ void test_weight_norm_folded_source_uses_direct_backend_upload() {
+ int main() {
+     try {
+         engine::io::json::enable_serialized_json_parsing();
++        test_gguf_mapping_policy();
++        test_unaligned_tensor_views();
+         test_typed_gguf_metadata();
+         test_safetensors_to_gguf_roundtrip();
+         test_concurrent_storage_release();
++        {
++            const engine::assets::ScopedGgufMapping full("full");
++            test_concurrent_storage_release();
++        }
+         test_extensionless_tensor_source_is_sniffed();
+         test_source_policy_cache_and_views();
+         test_packed_multi_source_gguf();
+diff --git a/tests/unittests/test_vulkan_fa_overflow.cpp b/tests/unittests/test_vulkan_fa_overflow.cpp
+new file mode 100644
+index 00000000..0932b638
+--- /dev/null
++++ b/tests/unittests/test_vulkan_fa_overflow.cpp
+@@ -0,0 +1,174 @@
++#include <ggml-backend.h>
++#include <ggml-cpp.h>
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <exception>
++#include <iostream>
++#include <limits>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace {
++
++void require(bool condition, const std::string & message) {
++    if (!condition) {
++        throw std::runtime_error(message);
++    }
++}
++
++struct Case {
++    const char * name;
++    int n_head_q;
++    int n_head_kv;
++    int n_tokens;
++    int kv_len;
++    int visible_len;  // 0 = unmasked
++    float v_magnitude;
++};
++
++bool run_case(ggml_backend_t backend, const Case & tc) {
++    constexpr int d = 128;
++    // 0.2% allows FP16 rounding variance (e.g. RTZ non-split normalization ~0.11%)
++    // while still catching FP16 saturation (65504) or split-K FLT_MAX overflow.
++    constexpr float rel_tol = 2e-3f;
++
++    ggml_context_ptr ctx(ggml_init({4 * 1024 * 1024, nullptr, true}));
++    require(ctx != nullptr, "ggml_init failed");
++
++    auto * q = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, d, tc.n_tokens, tc.n_head_q);
++    auto * k = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, d, tc.kv_len, tc.n_head_kv);
++    auto * v = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, d, tc.kv_len, tc.n_head_kv);
++    ggml_tensor * mask = tc.visible_len > 0
++        ? ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, tc.kv_len, tc.n_tokens)
++        : nullptr;
++
++    const float scale = 1.0f / std::sqrt(static_cast<float>(d));
++    auto * out = ggml_flash_attn_ext(ctx.get(), q, k, v, mask, scale, 0.0f, 0.0f);
++    ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
++
++    if (!ggml_backend_supports_op(backend, out)) {
++        return false;
++    }
++
++    auto * graph = ggml_new_graph(ctx.get());
++    ggml_build_forward_expand(graph, out);
++
++    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
++    require(buf != nullptr, std::string(tc.name) + ": buffer allocation failed");
++
++    const std::vector<float> q_data(static_cast<size_t>(d) * tc.n_tokens * tc.n_head_q, 0.0f);
++    const std::vector<ggml_fp16_t> k_data(static_cast<size_t>(d) * tc.kv_len * tc.n_head_kv, ggml_fp32_to_fp16(0.0f));
++    std::vector<ggml_fp16_t> v_data(static_cast<size_t>(d) * tc.kv_len * tc.n_head_kv, ggml_fp32_to_fp16(0.0f));
++
++    const ggml_fp16_t v_pos = ggml_fp32_to_fp16(tc.v_magnitude);
++    const ggml_fp16_t v_neg = ggml_fp32_to_fp16(-tc.v_magnitude);
++    const float exp_pos = ggml_fp16_to_fp32(v_pos);
++    const float exp_neg = ggml_fp16_to_fp32(v_neg);
++    const int active_kv = tc.visible_len > 0 ? tc.visible_len : tc.kv_len;
++
++    // First half of channels is +V, second half is -V on visible positions; masked-out
++    // positions stay 0 so an ignored mask would bias the normalized output.
++    for (int h = 0; h < tc.n_head_kv; ++h) {
++        for (int pos = 0; pos < active_kv; ++pos) {
++            const size_t base = (static_cast<size_t>(h) * tc.kv_len + pos) * d;
++            for (int c = 0; c < d / 2; ++c) {
++                v_data[base + c] = v_pos;
++                v_data[base + d / 2 + c] = v_neg;
++            }
++        }
++    }
++
++    ggml_backend_tensor_set(q, q_data.data(), 0, ggml_nbytes(q));
++    ggml_backend_tensor_set(k, k_data.data(), 0, ggml_nbytes(k));
++    ggml_backend_tensor_set(v, v_data.data(), 0, ggml_nbytes(v));
++
++    if (mask != nullptr) {
++        const ggml_fp16_t m_vis = ggml_fp32_to_fp16(0.0f);
++        const ggml_fp16_t m_hid = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
++        std::vector<ggml_fp16_t> m_data(static_cast<size_t>(tc.kv_len) * tc.n_tokens, m_hid);
++        for (int r = 0; r < tc.n_tokens; ++r) {
++            for (int c = 0; c < tc.visible_len; ++c) {
++                m_data[static_cast<size_t>(r) * tc.kv_len + c] = m_vis;
++            }
++        }
++        ggml_backend_tensor_set(mask, m_data.data(), 0, ggml_nbytes(mask));
++    }
++
++    require(
++        ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS,
++        std::string(tc.name) + ": ggml_backend_graph_compute failed");
++
++    // ggml_flash_attn_ext outputs [d, n_head_q, n_tokens] in F32.
++    std::vector<float> result(static_cast<size_t>(d) * tc.n_head_q * tc.n_tokens);
++    ggml_backend_tensor_get(out, result.data(), 0, ggml_nbytes(out));
++
++    for (int t = 0; t < tc.n_tokens; ++t) {
++        for (int h = 0; h < tc.n_head_q; ++h) {
++            for (int c = 0; c < d; ++c) {
++                const size_t idx = (static_cast<size_t>(t) * tc.n_head_q + h) * d + c;
++                const float got = result[idx];
++                const float expected = (c < d / 2) ? exp_pos : exp_neg;
++                const float abs_err = std::fabs(got - expected);
++                if (!std::isfinite(got) || abs_err > std::fabs(expected) * rel_tol) {
++                    char buf_msg[256];
++                    std::snprintf(
++                        buf_msg,
++                        sizeof(buf_msg),
++                        "%s mismatch at (t=%d, h=%d, c=%d): expected %.6g, got %.6g",
++                        tc.name,
++                        t,
++                        h,
++                        c,
++                        expected,
++                        got);
++                    throw std::runtime_error(buf_msg);
++                }
++            }
++        }
++    }
++    return true;
++}
++
++}  // namespace
++
++int main() {
++    try {
++        if (ggml_backend_reg_count() == 0) {
++            ggml_backend_load_all();
++        }
++        auto * reg = ggml_backend_reg_by_name("Vulkan");
++        if (!reg || ggml_backend_reg_dev_count(reg) == 0) {
++            std::cout << "Skipping vulkan_fa_overflow_test: no Vulkan device\n";
++            return 77;
++        }
++        ggml_backend_ptr backend(ggml_backend_dev_init(ggml_backend_reg_dev_get(reg, 0), nullptr));
++        require(backend != nullptr, "Vulkan backend initialization failed");
++
++        const Case cases[] = {
++            // Single-tile GQA (dispatches CM1 on KHR_coopmat GPUs such as Radeon 890M):
++            // 64 * 2048 = 131,072 overflows FP16 numerator without FATTN_KQ_MAX_OFFSET.
++            {"gqa_kv64_v2048", 16, 8, 1, 64, 0, 2048.0f},
++            // Single-tile MHA (dispatches scalar path on Radeon 890M).
++            {"mha_kv64_v2048", 8, 8, 1, 64, 0, 2048.0f},
++            // Masked GQA (dispatches split-K CM1 on 16-CU devices: first split accumulates
++            // 320 * 224 = 71,680, triggering +/-FLT_MAX in split-K reduction without the offset).
++            {"gqa_kv1152_vis492_v224", 16, 8, 1, 1152, 492, 224.0f},
++        };
++
++        for (const auto & tc : cases) {
++            if (!run_case(backend.get(), tc)) {
++                std::cout << "Skipping vulkan_fa_overflow_test: device does not support " << tc.name << '\n';
++                return 77;
++            }
++        }
++
++        std::cout << "vulkan_fa_overflow_test passed\n";
++        return 0;
++    } catch (const std::exception & error) {
++        std::cerr << error.what() << '\n';
++        return 1;
++    }
++}

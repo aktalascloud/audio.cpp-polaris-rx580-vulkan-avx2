@@ -1,0 +1,257 @@
+#include "engine/framework/text/codepoints.h"
+#include "engine/framework/runtime/language.h"
+#include "engine/framework/text/language.h"
+#include "engine/community_models/kitten_tts/frontend.h"
+
+#include "engine/framework/debug/trace.h"
+#include "engine/framework/io/text.h"
+#include "engine/framework/text/preparation.h"
+#include "engine/framework/text/text_normalization.h"
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <stdexcept>
+#include <tuple>
+
+namespace engine::models::kitten_tts {
+
+namespace {
+
+std::pair<std::string, std::string> resolve_voice(
+    const std::optional<runtime::VoiceCondition> & voice, const KittenAssets & assets,
+    const std::string & language) {
+    auto hint = runtime::voice_language(voice);
+    if (!hint && !language.empty()) hint = language;
+    const bool multilingual = assets.route->variant == KittenVariant::Mini2;
+    auto id = multilingual ? assets.config.require("default_voices").require(hint.value_or("en")).as_string()
+                           : assets.route->default_voice;
+    if (voice && voice->speaker && voice->speaker->cached_voice_id) id = *voice->speaker->cached_voice_id;
+    if (multilingual) {
+        id = io::lowercase_ascii(id);
+        if (hint && !hint->empty()) {
+            const auto qualified = *hint + "." + id;
+            if (assets.voices.count(qualified)) id = qualified;
+        }
+    }
+    if (auto alias = assets.voice_aliases.find(id); alias != assets.voice_aliases.end()) id = alias->second;
+    if (!assets.voices.count(id)) throw std::runtime_error("unknown Kitten voice id: " + id);
+    if (multilingual) {
+        const auto & expected = assets.voice_languages.at(id);
+        if (hint && *hint != expected)
+            throw std::runtime_error("Kitten voice " + id + " does not belong to language " + *hint);
+        return {id, expected};
+    }
+    if (!hint) return {id, "en-us"};
+    const auto key = text::language_key(*hint);
+    if (key.empty()) return {id, ""};
+    static const auto codes = text::LanguageMap::exact({
+        {"en-us", "", {"en", "us", "american", "american english"}}});
+    if (!codes.find(key)) throw std::runtime_error("unsupported Kitten language: " + *hint + " (English only: en-us)");
+    return {id, "en-us"};
+}
+
+constexpr audio::EspeakOptions kEspeakOptions{";:,.!?(){}[]", audio::EspeakIpa::Plain, false};
+
+std::string basic_english_tokenize_join(const std::string &text) {
+    std::string out;
+    out.reserve(text.size());
+    bool separate = false;
+    for (const unsigned char ch : text) {
+        if (ch < 128 && std::isspace(ch)) {
+            separate = true;
+            continue;
+        }
+        const bool punctuation = ch < 128 && !std::isalnum(ch) && ch != '_';
+        if (!out.empty() && (separate || punctuation)) out.push_back(' ');
+        out.push_back(static_cast<char>(ch));
+        separate = punctuation;
+    }
+    return out;
+}
+
+struct PreparedFrontendText {
+    std::string normalized;
+    std::string phonemes;
+};
+
+PreparedFrontendText prepare_frontend_text(const runtime::Transcript &text, const std::string &language_code,
+                                           const KittenAssets &assets,
+                                           const engine::audio::EspeakPhonemizer &phonemizer) {
+    if (text.text.empty()) {
+        throw std::runtime_error("KittenTTS requires non-empty text");
+    }
+    if (assets.route->variant == KittenVariant::Mini2) {
+        if (language_code == "ja") {
+            throw std::runtime_error("Kitten Japanese text requires the upstream G2P; supply phonemes explicitly");
+        }
+        auto normalized = language_code == "en" ? engine::text::normalize_english_text(text.text) : text.text;
+        auto ps = engine::io::trim_ascii_whitespace(phonemizer.phonemize(normalized, kEspeakOptions));
+        // Upstream phonemizer v2 folds, plus the English eSpeak-to-model
+        // alphabet. English uses the portable eSpeak path, not Misaki's lexicon.
+        for (const auto & [from, to] : std::vector<std::pair<std::string, std::string>>{
+                 {"aɪ", "I"}, {"aʊ", "W"}, {"eɪ", "A"}, {"oʊ", "O"}, {"ɔɪ", "Y"},
+                 {"dʒ", "ʤ"}, {"tʃ", "ʧ"}, {"ɭ", "l"}, {"ɫ", "l"}, {"ɵ", "ø"},
+                 {"ε", "ɛ"}, {" ", " "}, {"\t", " "}, {"«", ""}, {"»", ""},
+                 {"‘", ""}, {"’", ""}, {"'", ""}, {"~", ""}, {"·", ""}, {"#", ""},
+                 {"g", "ɡ"}, {"̪", ""}, {"̩", ""}, {"̍", ""}, {"̯", ""}}) {
+            ps = engine::text::replace_all(std::move(ps), from, to);
+        }
+        if (language_code == "en") {
+            ps = engine::text::replace_all(std::move(ps), "ɚ", "əɹ");
+            ps = engine::text::replace_all(std::move(ps), "r", "ɹ");
+            ps = engine::text::replace_all(std::move(ps), "ː", "");
+            ps = engine::text::replace_all(std::move(ps), "ɾ", "T");
+            ps = engine::text::replace_all(std::move(ps), "ʔ", "t");
+        }
+        return {std::move(normalized), std::move(ps)};
+    }
+    if (language_code != "en-us") {
+        throw std::runtime_error("unsupported Kitten language code: " + language_code + " (English only: en-us)");
+    }
+    namespace prep = engine::text::normalization;
+    static const prep::PreparationOptions options{
+        prep::UnicodeForm::Preserve, prep::Whitespace::Trim, prep::LetterCase::Preserve, prep::Quotes::Preserve,
+        prep::TerminalPunctuation{",", {".", "!", "?", ";", ":"}}};
+    const auto normalized = prep::prepare_text(text.text, options);
+    return PreparedFrontendText{
+        normalized,
+        basic_english_tokenize_join(phonemizer.phonemize(normalized, kEspeakOptions)),
+    };
+}
+
+struct EncodedInputIds {
+    std::vector<int32_t> ids;
+    size_t phoneme_count = 0;
+};
+
+EncodedInputIds encode_input_ids_and_count(const std::string &phonemes, const KittenAssets &assets) {
+    EncodedInputIds encoded;
+    encoded.ids.reserve(phonemes.size() + 3);
+    encoded.ids.push_back(0);
+    for (const auto & symbol : text::split_codepoints(phonemes)) {
+        const auto it = assets.vocab.find(assets.route->variant == KittenVariant::Mini2 && (symbol == "(" || symbol == ")") ? "," : symbol);
+        if (it == assets.vocab.end()) {
+            engine::debug::trace_log_scalar("kitten.skipped_phoneme", std::string_view(symbol));
+            continue;
+        }
+        encoded.ids.push_back(it->second);
+        ++encoded.phoneme_count;
+    }
+    encoded.ids.push_back(10);
+    encoded.ids.push_back(0);
+    return encoded;
+}
+
+std::vector<float> style_for_phoneme_count(const KittenVoicePack &pack, size_t text_length) {
+    if (pack.cols != 256) {
+        throw std::runtime_error("Kitten voice pack must have 256 columns: " + pack.id);
+    }
+    if (text_length == 0) {
+        throw std::runtime_error("Kitten text must not be empty");
+    }
+    const size_t row = std::min(text_length, static_cast<size_t>(pack.rows - 1));
+    const size_t offset = row * static_cast<size_t>(pack.cols);
+    std::vector<float> style(static_cast<size_t>(pack.cols));
+    std::memcpy(style.data(), pack.values.data() + offset, static_cast<size_t>(pack.cols) * sizeof(float));
+    return style;
+}
+
+float resolve_speaking_rate(const std::optional<runtime::VoiceCondition> &voice) {
+    if (!voice.has_value() || !voice->style.has_value() || !voice->style->speaking_rate.has_value()) {
+        return 1.0f;
+    }
+    const float rate = *voice->style->speaking_rate;
+    if (!(rate > 0.0f)) {
+        throw std::runtime_error("Kitten speaking_rate must be positive");
+    }
+    return rate;
+}
+
+float apply_speed_prior(float speaking_rate, const std::string &voice_id, const KittenAssets &assets) {
+    const auto it = assets.speed_priors.find(voice_id);
+    if (it == assets.speed_priors.end()) {
+        return speaking_rate;
+    }
+    return speaking_rate * it->second;
+}
+
+} // namespace
+
+KittenFrontendSessionState resolve_kitten_frontend_session_state(const std::optional<runtime::Transcript> &text,
+                                                                 const std::optional<runtime::VoiceCondition> &voice,
+                                                                 const KittenAssets &assets) {
+    KittenFrontendSessionState state;
+    std::tie(state.voice_id, state.language_code) = resolve_voice(voice, assets, text ? text->language : "");
+    const auto voice_it = assets.voices.find(state.voice_id);
+    if (voice_it == assets.voices.end()) {
+        throw std::runtime_error("unknown Kitten voice id: " + state.voice_id);
+    }
+    state.voice_pack = &voice_it->second;
+    state.speaking_rate = apply_speed_prior(resolve_speaking_rate(voice), state.voice_id, assets);
+    return state;
+}
+
+void validate_kitten_frontend_session_state(const runtime::Transcript &text,
+                                            const std::optional<runtime::VoiceCondition> &voice,
+                                            const KittenFrontendSessionState &state, const KittenAssets &assets) {
+    const auto [resolved_voice_id, resolved_language_code] = resolve_voice(voice, assets, text.language);
+    if (resolved_voice_id != state.voice_id) {
+        throw std::runtime_error("Kitten session voice_id changed after launch: " + state.voice_id + " -> " +
+                                 resolved_voice_id);
+    }
+    if (resolved_language_code != state.language_code) {
+        throw std::runtime_error("Kitten session language_code changed after launch: " + state.language_code + " -> " +
+                                 resolved_language_code);
+    }
+    const auto voice_it = assets.voices.find(state.voice_id);
+    if (voice_it == assets.voices.end() || &voice_it->second != state.voice_pack) {
+        throw std::runtime_error("Kitten session voice pack changed after launch");
+    }
+    const float resolved_speaking_rate = apply_speed_prior(resolve_speaking_rate(voice), state.voice_id, assets);
+    if (resolved_speaking_rate != state.speaking_rate) {
+        throw std::runtime_error("Kitten session speaking_rate changed after launch");
+    }
+}
+
+KittenSynthesisInput build_kitten_synthesis_input(const runtime::Transcript &text,
+                                                  const KittenFrontendSessionState &state, const KittenAssets &assets,
+                                                  const engine::audio::EspeakPhonemizer &phonemizer,
+                                                  std::optional<std::string_view> phonemes) {
+    if (state.voice_pack == nullptr) {
+        throw std::runtime_error("Kitten frontend session voice pack was not prepared");
+    }
+    const PreparedFrontendText prepared = phonemes ? PreparedFrontendText{text.text, std::string(*phonemes)} :
+        prepare_frontend_text(text, state.language_code, assets, phonemizer);
+    const EncodedInputIds encoded = encode_input_ids_and_count(prepared.phonemes, assets);
+    if (encoded.phoneme_count > 510) {
+        throw std::runtime_error("Kitten phoneme string exceeds 510 symbols; segmenting is not "
+                                 "implemented in the framework path yet");
+    }
+    KittenSynthesisInput input;
+    input.voice_id = state.voice_id;
+    input.language_code = state.language_code;
+    input.phonemes = prepared.phonemes;
+    const bool mini2 = assets.route->variant == KittenVariant::Mini2;
+    // Mini 0.8 selects its style with Python len(text) on the prepared chunk.
+    input.normalized_text_length = mini2 ? prepared.normalized.size() : text::count_codepoints(prepared.normalized);
+    input.input_ids = encoded.ids;
+    input.style = style_for_phoneme_count(*state.voice_pack,
+        mini2 ? encoded.ids.size() - 1 : input.normalized_text_length);
+    input.speaking_rate = state.speaking_rate;
+    if (static_cast<int64_t>(input.input_ids.size()) > assets.context_length) {
+        throw std::runtime_error("Kitten tokenized input exceeds model context length");
+    }
+    return input;
+}
+
+int64_t estimate_kitten_request_tokens(const runtime::SessionPreparationRequest &request,
+                                       const KittenFrontendSessionState &state, const KittenAssets &assets,
+                                       const engine::audio::EspeakPhonemizer &phonemizer) {
+    if (!request.text.has_value()) {
+        return 0;
+    }
+    const auto input = build_kitten_synthesis_input(*request.text, state, assets, phonemizer);
+    return static_cast<int64_t>(input.input_ids.size());
+}
+
+} // namespace engine::models::kitten_tts

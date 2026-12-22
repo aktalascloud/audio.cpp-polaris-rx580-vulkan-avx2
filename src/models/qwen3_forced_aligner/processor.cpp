@@ -1,0 +1,357 @@
+#include "engine/models/qwen3_forced_aligner/processor.h"
+#include "engine/framework/text/language.h"
+#include "engine/framework/text/codepoints.h"
+#include "engine/models/qwen3_forced_aligner/nagisa_segmenter.h"
+#include "engine/framework/debug/trace.h"
+#include "engine/framework/io/text.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+#include <utility>
+
+namespace engine::models::qwen3_forced_aligner {
+namespace {
+
+bool is_cjk(uint32_t codepoint) {
+    return text::cjk_unified_ideographs_block.contains(codepoint) ||
+        text::cjk_extension_a_block.contains(codepoint) ||
+        text::cjk_extension_b_block.contains(codepoint) ||
+        text::cjk_extension_c_block.contains(codepoint) ||
+        text::cjk_extension_d_block.contains(codepoint) ||
+        text::cjk_extension_e_block.contains(codepoint) ||
+        text::cjk_compatibility_ideographs_block.contains(codepoint);
+}
+
+bool is_kept_non_ascii_letter_or_number(uint32_t codepoint) {
+    return (codepoint >= 0x00C0 && codepoint <= 0x02AF) ||
+        text::greek_and_coptic_block.contains(codepoint) ||
+        (codepoint >= 0x0400 && codepoint <= 0x052F) ||
+        text::thai_block.contains(codepoint) ||
+        text::kana.contains(codepoint) ||
+        text::hangul_syllables_block.contains(codepoint);
+}
+
+bool is_kept_char(uint32_t codepoint) {
+    return codepoint == '\'' || text::is_ascii_alnum(codepoint) ||
+        is_kept_non_ascii_letter_or_number(codepoint);
+}
+
+std::vector<std::string> split_words(const std::string & input, bool split_punctuation) {
+    std::vector<std::string> words;
+    std::string word;
+    const auto flush = [&] {
+        if (!word.empty()) {
+            words.push_back(std::move(word));
+            word.clear();
+        }
+    };
+    for (const auto & ch : text::codepoint_spans(input)) {
+        const auto cp = ch.codepoint;
+        if (is_cjk(cp)) {
+            flush();
+            words.emplace_back(ch.text);
+        } else if (is_kept_char(cp)) {
+            word += ch.text;
+        } else if (split_punctuation || cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r') {
+            flush();
+        }
+    }
+    flush();
+    return words;
+}
+
+}  // namespace
+
+std::vector<std::string> tokenize_alignable_words(
+    const std::string & text,
+    const std::string & language) {
+    const auto normalized_language = engine::io::lowercase_ascii(language);
+    return split_words(text, normalized_language == "chinese" || normalized_language == "cantonese");
+}
+
+bool has_alignable_words(
+    const std::string & text,
+    const std::string & language) {
+    return !tokenize_alignable_words(text, language).empty();
+}
+
+namespace {
+
+std::vector<int64_t> fix_timestamp(const std::vector<int64_t> & data) {
+    const size_t n = data.size();
+    if (n == 0) {
+        return {};
+    }
+    std::vector<int64_t> dp(n, 1);
+    std::vector<int64_t> parent(n, -1);
+    for (size_t i = 1; i < n; ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            if (data[j] <= data[i] && dp[j] + 1 > dp[i]) {
+                dp[i] = dp[j] + 1;
+                parent[i] = static_cast<int64_t>(j);
+            }
+        }
+    }
+    const auto max_it = std::max_element(dp.begin(), dp.end());
+    size_t index = static_cast<size_t>(std::distance(dp.begin(), max_it));
+    std::vector<bool> normal(n, false);
+    while (true) {
+        normal[index] = true;
+        if (parent[index] < 0) {
+            break;
+        }
+        index = static_cast<size_t>(parent[index]);
+    }
+
+    std::vector<int64_t> result = data;
+    size_t i = 0;
+    while (i < n) {
+        if (normal[i]) {
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        while (j < n && !normal[j]) {
+            ++j;
+        }
+        const size_t anomaly_count = j - i;
+        bool has_left = false;
+        bool has_right = false;
+        int64_t left = 0;
+        int64_t right = 0;
+        for (size_t k = i; k > 0; --k) {
+            if (normal[k - 1]) {
+                has_left = true;
+                left = result[k - 1];
+                break;
+            }
+        }
+        for (size_t k = j; k < n; ++k) {
+            if (normal[k]) {
+                has_right = true;
+                right = result[k];
+                break;
+            }
+        }
+        if (anomaly_count <= 2) {
+            for (size_t k = i; k < j; ++k) {
+                if (!has_left && !has_right) {
+                    result[k] = data[k];
+                } else if (!has_left) {
+                    result[k] = right;
+                } else if (!has_right) {
+                    result[k] = left;
+                } else {
+                    result[k] = (k - (i - 1)) <= (j - k) ? left : right;
+                }
+            }
+        } else {
+            for (size_t k = i; k < j; ++k) {
+                if (has_left && has_right) {
+                    const double step = static_cast<double>(right - left) / static_cast<double>(anomaly_count + 1);
+                    result[k] = static_cast<int64_t>(left + step * static_cast<double>(k - i + 1));
+                } else if (has_left) {
+                    result[k] = left;
+                } else if (has_right) {
+                    result[k] = right;
+                }
+            }
+        }
+        i = j;
+    }
+    return result;
+}
+
+}  // namespace
+
+Qwen3ForcedAlignProcessor::Qwen3ForcedAlignProcessor(
+    const engine::models::qwen3_asr::Qwen3ASRAssets & assets,
+    const engine::models::qwen3_asr::Qwen3ASRTextTokenizer & tokenizer)
+    : assets_(assets),
+      tokenizer_(tokenizer) {}
+
+Qwen3ForcedAlignProcessor::~Qwen3ForcedAlignProcessor() = default;
+
+std::vector<std::string> Qwen3ForcedAlignProcessor::tokenize_words(
+    const std::string & text,
+    const std::string & language) const {
+    std::vector<std::string> words;
+    // The upstream Japanese/Korean tokenizers retain Unicode letters/numbers
+    // and apostrophes. Do not use the legacy broad codepoint ranges here:
+    // those also retain Japanese punctuation and omit Hangul jamo.
+    const auto append_word = [&](const std::string & word) {
+        std::string cleaned;
+        for (const auto & ch : text::codepoint_spans(word)) {
+            if (ch.codepoint == '\'' || text::is_unicode_letter(ch.codepoint) || text::is_unicode_number(ch.codepoint)) {
+                cleaned += ch.text;
+            }
+        }
+        if (!cleaned.empty()) words.push_back(std::move(cleaned));
+    };
+    static const auto segmenters = text::LanguageMap::exact({
+        {"ja", "ja", {"japanese"}}, {"ko", "ko", {"korean"}}});
+    const auto normalized_language = segmenters.find(engine::io::lowercase_ascii(language));
+    if ((normalized_language == "ja" &&
+         (!assets_.resources.has_file("nagisa_config") || !assets_.resources.has_tensor_source("nagisa_weights"))) ||
+        (normalized_language == "ko" &&
+         !assets_.resources.has_file("korean_dictionary"))) {
+        debug::log_message(debug::LogLevel::Warning, "qwen3_forced_aligner",
+            "Tokenizer assets for " + language + " are missing; using legacy word segmentation with reduced timestamp accuracy. "
+            "Download the updated Qwen3-ForcedAligner-0.6B GGUF from audio-cpp/audio.cpp-gguf, "
+            "or repack your GGUF with the tokenizer assets as described in docs/models/qwen3_forced_aligner.md");
+        return tokenize_alignable_words(text, language);
+    }
+    if (normalized_language == "ja") {
+        if (!japanese_segmenter_) {
+            japanese_segmenter_ = std::make_unique<NagisaSegmenter>(assets_.resources);
+        }
+        for (const auto & word : japanese_segmenter_->segment(text)) {
+            append_word(word);
+        }
+    } else if (normalized_language == "ko") {
+        if (!korean_dictionary_) {
+            std::ifstream file(assets_.resources.require_file("korean_dictionary"));
+            if (!file) throw std::runtime_error("Cannot open Korean alignment dictionary");
+            auto dictionary = std::make_unique<std::unordered_set<std::string>>();
+            std::string line, word;
+            while (std::getline(file, line)) {
+                std::istringstream fields(line);
+                if (fields >> word) dictionary->insert(word);
+            }
+            if (dictionary->empty()) throw std::runtime_error("Korean alignment dictionary is empty");
+            korean_dictionary_ = std::move(dictionary);
+        }
+        // Upstream LTokenizer with scores=1, default_score=0, tolerance=0:
+        // longest dictionary prefix of at least two codepoints, otherwise the
+        // whole whitespace-delimited token. Clean L and R only after splitting.
+        std::string token;
+        auto flush = [&] {
+            if (token.empty()) return;
+            const auto chars = text::codepoint_spans(token);
+            size_t split = token.size();
+            std::string prefix = token;
+            for (size_t length = chars.size(); length >= 2; --length) {
+                if (korean_dictionary_->count(prefix)) { split = prefix.size(); break; }
+                prefix.resize(chars[length - 1].start);
+            }
+            for (const auto & part : {token.substr(0, split), token.substr(split)}) {
+                append_word(part);
+            }
+            token.clear();
+        };
+        for (const auto & ch : text::codepoint_spans(text)) {
+            const auto cp = ch.codepoint;
+            if (text::is_extended_whitespace(cp)) flush();
+            else token += ch.text;
+        }
+        flush();
+    } else {
+        words = tokenize_alignable_words(text, language);
+    }
+    return words;
+}
+
+ForcedAlignPrompt Qwen3ForcedAlignProcessor::build_prompt(
+    std::vector<std::string> words,
+    int64_t audio_feature_tokens) const {
+    if (words.empty()) {
+        throw std::runtime_error("Qwen3 forced aligner requires non-empty normalized text");
+    }
+    std::string aligner_text = "<|audio_start|><|audio_pad|><|audio_end|>";
+    for (const auto & word : words) {
+        aligner_text += word;
+        aligner_text += "<timestamp><timestamp>";
+    }
+    auto prompt = tokenizer_.build_raw_audio_prompt(aligner_text, audio_feature_tokens);
+    std::vector<int32_t> timestamp_positions;
+    const auto timestamp_token = static_cast<int32_t>(assets_.config.timestamp_token_id);
+    for (size_t i = 0; i < prompt.input_ids.size(); ++i) {
+        if (prompt.input_ids[i] == timestamp_token) {
+            timestamp_positions.push_back(static_cast<int32_t>(i));
+        }
+    }
+    if (timestamp_positions.size() != words.size() * 2) {
+        throw std::runtime_error("Qwen3 forced aligner timestamp placeholder count mismatch");
+    }
+    return {std::move(prompt), std::move(words), std::move(timestamp_positions)};
+}
+
+std::vector<engine::runtime::WordTimestamp> Qwen3ForcedAlignProcessor::parse_timestamps(
+    const std::vector<std::string> & words,
+    const std::vector<int32_t> & timestamp_ids,
+    int sample_rate,
+    int64_t audio_frames,
+    bool clamp_timestamps_to_audio) const {
+    if (timestamp_ids.size() != words.size() * 2) {
+        throw std::runtime_error("Qwen3 forced aligner timestamp prediction count mismatch");
+    }
+    if (assets_.config.timestamp_segment_time_ms <= 0) {
+        throw std::runtime_error("Qwen3 forced aligner model is missing timestamp_segment_time");
+    }
+    if (sample_rate <= 0) {
+        throw std::runtime_error("Qwen3 forced aligner sample_rate must be positive");
+    }
+    std::vector<int64_t> timestamp_ms;
+    timestamp_ms.reserve(timestamp_ids.size());
+    for (const int32_t id : timestamp_ids) {
+        if (id < 0) {
+            throw std::runtime_error("Qwen3 forced aligner produced negative timestamp id");
+        }
+        timestamp_ms.push_back(static_cast<int64_t>(id) * assets_.config.timestamp_segment_time_ms);
+    }
+    timestamp_ms = fix_timestamp(timestamp_ms);
+    std::vector<engine::runtime::WordTimestamp> out;
+    out.reserve(words.size());
+    for (size_t i = 0; i < words.size(); ++i) {
+        const int64_t start_ms = timestamp_ms[i * 2];
+        const int64_t end_ms = timestamp_ms[i * 2 + 1];
+        engine::runtime::WordTimestamp timestamp;
+        timestamp.span.start_sample =
+            static_cast<int64_t>(std::llround(static_cast<double>(start_ms) * sample_rate / 1000.0));
+        timestamp.span.end_sample =
+            static_cast<int64_t>(std::llround(static_cast<double>(end_ms) * sample_rate / 1000.0));
+        timestamp.word = words[i];
+        timestamp.confidence = 0.0F;
+        out.push_back(std::move(timestamp));
+    }
+    // The official Qwen3 forced aligner can emit equal start/end timestamps for
+    // some transcript tokenizations. Keep the predicted ordering, but repair
+    // zero-length spans before exposing framework WordTimestamp output.
+    const int64_t min_span_samples = std::max<int64_t>(
+        1,
+        static_cast<int64_t>(std::llround(
+            static_cast<double>(assets_.config.timestamp_segment_time_ms) * sample_rate / 1000.0)));
+    int64_t previous_end = 0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        auto & timestamp = out[i];
+        const int64_t remaining_words = static_cast<int64_t>(out.size() - i - 1);
+        timestamp.span.start_sample = std::max(timestamp.span.start_sample, previous_end);
+        if (clamp_timestamps_to_audio && audio_frames > 0) {
+            const int64_t latest_start = std::max<int64_t>(0, audio_frames - remaining_words - 1);
+            timestamp.span.start_sample = std::min(timestamp.span.start_sample, latest_start);
+        }
+        if (timestamp.span.end_sample <= timestamp.span.start_sample) {
+            const int64_t min_end = timestamp.span.start_sample + min_span_samples;
+            if (i + 1 < out.size() && out[i + 1].span.start_sample > timestamp.span.start_sample) {
+                timestamp.span.end_sample = std::min(min_end, out[i + 1].span.start_sample);
+            } else {
+                timestamp.span.end_sample = min_end;
+            }
+        }
+        if (clamp_timestamps_to_audio && audio_frames > 0) {
+            const int64_t latest_end = std::max<int64_t>(1, audio_frames - remaining_words);
+            timestamp.span.end_sample = std::min(timestamp.span.end_sample, latest_end);
+            if (timestamp.span.end_sample <= timestamp.span.start_sample) {
+                timestamp.span.start_sample = std::max<int64_t>(0, timestamp.span.end_sample - 1);
+            }
+        }
+        previous_end = timestamp.span.end_sample;
+    }
+    return out;
+}
+
+}  // namespace engine::models::qwen3_forced_aligner
